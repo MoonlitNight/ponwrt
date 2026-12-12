@@ -1,0 +1,236 @@
+name: Build XG-140G-TF
+
+run-name: Build XG-140G-TF
+
+# Manual only, matching the existing build-device workflow.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-xg140g-tf
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build XG-140G-TF
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SOC: an7581
+      DEVICE: nokia_xg-140g-tf-ubi
+      # Vantage theme feed (luci-theme-vantage + luci-app-vantage + add-ons).
+      THEME_REPO: https://github.com/anothaDev/luci-theme-vantage.git
+      THEME_REF: main
+      # Enceka/luci-app-airoha-npu — the repo root IS the package.
+      NPU_REPO: https://github.com/Enceka/luci-app-airoha-npu.git
+      NPU_REF: main
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: ponwrt-dl-xg140g-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
+          restore-keys: |
+            ponwrt-dl-xg140g-
+            ponwrt-dl-an7581-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          # Key on the workflow file too, so changing THEME_REF/NPU_REF/config
+          # starts a fresh ccache lineage; restore-keys still gives partial hits.
+          key: ccache-${{ runner.os }}-${{ hashFiles('configs/*.config', 'feeds.conf.default', '.github/workflows/build-xg140g-tf.yml') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
+      - name: Configure ccache
+        run: |
+          mkdir -p .ccache
+          # Keep the cache under the ~10 GB GitHub cache budget (dl + ccache).
+          CCACHE_DIR="$PWD/.ccache" ccache --max-size=2G
+
+      - name: Add Vantage feed
+        run: |
+          # feeds.conf is absent (only .default), and scripts/feeds prefers
+          # feeds.conf, so copy it and append the Vantage multi-package feed.
+          [ -f feeds.conf ] || cp feeds.conf.default feeds.conf
+          echo "src-git vantage ${THEME_REPO};${THEME_REF}" >> feeds.conf
+          tail -n 3 feeds.conf
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Add luci-app-airoha-npu package
+        run: |
+          # The repository root IS the package, so clone it into package/ after
+          # feeds are installed (feeds/luci/luci.mk then exists for its build).
+          rm -rf package/luci-app-airoha-npu
+          git clone --depth 1 --branch "${NPU_REF}" "${NPU_REPO}" package/luci-app-airoha-npu
+          test -f package/luci-app-airoha-npu/Makefile
+
+      - name: Load repository signing key
+        env:
+          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
+        run: |
+          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
+            umask 077
+            printf '%s\n' "$PONWRT_APK_PRIVATE_KEY" > private-key.pem
+            openssl ec -in private-key.pem -pubout -out public-key.pem
+          fi
+
+      - name: Configure single device + extra packages
+        run: |
+          # Start from the shipped per-SoC config, keep only the selected device,
+          # then layer the Vantage theme / dashboard and the Airoha NPU app.
+          test -f "configs/${SOC}.config" || { echo "Unknown SoC: $SOC"; exit 1; }
+
+          python3 - "$SOC" "$DEVICE" <<'PY'
+          import re
+          import sys
+
+          soc, dev = sys.argv[1], sys.argv[2]
+          src = f"configs/{soc}.config"
+
+          # Matches CONFIG_TARGET_DEVICE[_PACKAGES]_<soc>_DEVICE_<dev> with an exact
+          # device-name boundary, so e.g. "x-ct" never matches "x-ct-usb-sfp".
+          keep = re.compile(
+              r"^(# )?CONFIG_TARGET_DEVICE_(PACKAGES_)?airoha_%s_DEVICE_%s(=| )"
+              % (re.escape(soc), re.escape(dev))
+          )
+          marker = f"CONFIG_TARGET_DEVICE_airoha_{soc}_DEVICE_"
+
+          out = []
+          seen = False
+          for line in open(src, encoding="utf-8"):
+              line = line.rstrip("\n")
+              if marker in line and line.lstrip("# ").startswith("CONFIG_TARGET_DEVICE_"):
+                  if keep.match(line):
+                      out.append(line)
+                      seen = True
+                  # drop every other device's selection lines
+                  continue
+              out.append(line)
+
+          if not seen:
+              sys.exit(f"device '{dev}' is not part of configs/{soc}.config")
+
+          open(".config", "w", encoding="utf-8").write("\n".join(out) + "\n")
+          PY
+
+          # Layer the extra package selections on top of the filtered base config.
+          cat >> .config <<'EOF'
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          CONFIG_PACKAGE_luci-theme-vantage=y
+          CONFIG_PACKAGE_luci-app-vantage=y
+          CONFIG_PACKAGE_luci-app-airoha-npu=y
+          CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-airoha-npu-zh-cn=y
+          EOF
+
+          # Force Vantage as the default theme. The theme ships
+          # /etc/uci-defaults/30_luci-theme-vantage; a "zzzz" script runs later
+          # and wins over any other default-theme setter. files/ is the standard
+          # custom-rootfs overlay (see include/image.mk prepare_rootfs).
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/zzzz-vantage-theme <<'EOF'
+          #!/bin/sh
+          uci -q set luci.main.mediaurlbase=/luci-static/vantage
+          uci -q commit luci
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/zzzz-vantage-theme
+
+          make defconfig
+
+          # Guard 1: exactly one device selected after defconfig.
+          selected="$(grep -oE '^CONFIG_TARGET_DEVICE_airoha_[a-z0-9]+_DEVICE_[^=]+=y' .config || true)"
+          count="$(printf '%s\n' "$selected" | grep -c . || true)"
+          echo "Selected devices:"
+          printf '%s\n' "$selected"
+          if [ "$count" -ne 1 ]; then
+            echo "::error::Expected exactly 1 device, got $count"
+            exit 1
+          fi
+          if ! printf '%s\n' "$selected" | grep -q "_DEVICE_${DEVICE}=y"; then
+            echo "::error::Selected device ${DEVICE} not present after defconfig"
+            exit 1
+          fi
+
+          # Guard 2: our packages survived defconfig (deps resolved).
+          for sym in \
+            CONFIG_PACKAGE_luci-theme-vantage \
+            CONFIG_PACKAGE_luci-app-vantage \
+            CONFIG_PACKAGE_luci-app-airoha-npu ; do
+            if ! grep -qE "^${sym}=y$" .config; then
+              echo "::error::${sym} is not enabled after defconfig"
+              exit 1
+            fi
+            echo "OK: ${sym}=y"
+          done
+
+          # Guard 3: ccache is actually enabled after defconfig.
+          if ! grep -qE '^CONFIG_CCACHE=y$' .config; then
+            echo "::error::CONFIG_CCACHE did not stick after defconfig"
+            exit 1
+          fi
+          echo "OK: CONFIG_CCACHE=y"
+
+      - name: Download sources
+        run: make download -j"$(nproc)"
+
+      - name: Build firmware
+        run: make -j"$(nproc)"
+
+      - name: Pack firmware
+        run: |
+          imagedir="bin/targets/airoha/${SOC}"
+          test -d "$imagedir" || { echo "Image dir not found: $imagedir"; exit 1; }
+          mkdir -p release
+          name="ponwrt-${SOC}-${DEVICE}.tar.zst"
+          # Only the top-level firmware images for the built device.
+          if find "$imagedir" -maxdepth 1 -type f | grep -q .; then
+            tar --zstd -cf "release/${name}" -C "$imagedir" \
+              $(find "$imagedir" -maxdepth 1 -type f -exec basename {} \;)
+          else
+            echo "No image files in $imagedir"; exit 1
+          fi
+          ls -lh "release/${name}"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-${{ env.SOC }}-${{ env.DEVICE }}
+          path: release/*.tar.zst
+          if-no-files-found: error
+          retention-days: 7
