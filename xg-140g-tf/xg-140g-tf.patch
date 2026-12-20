@@ -130,7 +130,7 @@ index edcd964343..6a446ce78d 100755
  	json_add_object identity
  	json_add_object targets
 diff --git a/target/linux/airoha/image/an7581.mk b/target/linux/airoha/image/an7581.mk
-index a99afde98a..e110e9d146 100644
+index a99afde98a..7dbe877cb0 100644
 --- a/target/linux/airoha/image/an7581.mk
 +++ b/target/linux/airoha/image/an7581.mk
 @@ -493,6 +493,28 @@ define Device/nokia_xg-040g-tf-ubi
@@ -147,7 +147,7 @@ index a99afde98a..e110e9d146 100644
 +  DEVICE_DTS := an7581-nokia_xg-140g-tf-ubi
 +  UBOOTENV_IN_UBI := 1
 +  KERNEL_IN_UBI := 1
-+  KERNEL := kernel-bin | gzip
++  KERNEL := kernel-bin | libdeflate-gzip
 +  KERNEL_INITRAMFS := kernel-bin | lzma | \
 +	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 128k
 +  KERNEL_INITRAMFS_SUFFIX := -recovery.itb
