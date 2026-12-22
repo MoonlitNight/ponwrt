@@ -95,6 +95,11 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Apply XG-140G-TF EN7572 feed patch
+        run: |
+          git apply --check xg-140g-tf/airoha-en7572-empty-bob.patch
+          git apply xg-140g-tf/airoha-en7572-empty-bob.patch
+
       - name: Add luci-app-airoha-npu package
         run: |
           # The repository root IS the package, so clone it into package/ after
