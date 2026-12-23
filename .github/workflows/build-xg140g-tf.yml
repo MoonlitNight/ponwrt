@@ -18,9 +18,15 @@ jobs:
     name: Build XG-140G-TF
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    outputs:
+      cache_prefix: ${{ steps.cache-meta.outputs.prefix }}
+      cache_key: ${{ steps.cache-meta.outputs.key }}
     env:
       SOC: an7581
       DEVICE: nokia_xg-140g-tf-ubi
+      BUILD_CACHE_PREFIX: xg-140g-tf-build
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 4G
       # Vantage theme feed (luci-theme-vantage + luci-app-vantage + add-ons).
       THEME_REPO: https://github.com/anothaDev/luci-theme-vantage.git
       THEME_REF: main
@@ -30,6 +36,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+
+      - name: Compute build cache key
+        id: cache-meta
+        run: |
+          echo "prefix=${BUILD_CACHE_PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "key=${BUILD_CACHE_PREFIX}-${{ github.sha }}-${{ hashFiles('configs/nokia_xg-140g-tf-ubi.config', 'feeds.conf.default') }}" >> "$GITHUB_OUTPUT"
 
       - name: Apply XG-140G-TF patch
         run: |
@@ -66,21 +78,51 @@ jobs:
             ponwrt-dl-xg140g-
             ponwrt-dl-an7581-
 
-      - name: Cache ccache
-        uses: actions/cache@v4
+      - name: Restore build cache
+        id: cache-restore
+        uses: actions/cache/restore@v4
         with:
-          path: .ccache
-          # Key on the workflow file too, so changing THEME_REF/NPU_REF/config
-          # starts a fresh ccache lineage; restore-keys still gives partial hits.
-          key: ccache-${{ runner.os }}-${{ hashFiles('configs/*.config', 'feeds.conf.default', '.github/workflows/build-xg140g-tf.yml') }}
+          path: |
+            .ccache
+            staging_dir/host
+            staging_dir/toolchain-*
+            build_dir/toolchain-*
+            build_dir/host
+          key: ${{ steps.cache-meta.outputs.key }}
           restore-keys: |
+            ${{ env.BUILD_CACHE_PREFIX }}-
             ccache-${{ runner.os }}-
+
+      - name: Prepare restored cache
+        if: steps.cache-restore.outputs.cache-matched-key != ''
+        run: |
+          # 源码刚 checkout 的 mtime 是现在，缓存里的文件是旧时间戳，直接 make 会
+          # 认为全部过期。普通文件 touch 到现在；stamp/.built 等戳记统一 touch
+          # 到同一个未来时刻（必须同一绝对时间），否则 tmp/.build 会把 .prepared
+          # 比下去，tools/toolchain 又会重编。
+          DIRS="staging_dir/host build_dir/host"
+          for d in staging_dir/toolchain-* build_dir/toolchain-*; do [ -d "$d" ] && DIRS="$DIRS $d"; done
+          FUT=$(date -d 'now + 6 hours' '+%Y-%m-%d %H:%M:%S')
+          find $DIRS -type f \
+            ! -path '*/stamp/*' ! -name '.built*' ! -name '.configured*' \
+            ! -name '.prepared*' ! -name '.installed*' \
+            -exec touch -h {} + 2>/dev/null || true
+          find $DIRS \( -path '*/stamp/*' -o -name '.built*' -o -name '.configured*' \
+               -o -name '.prepared*' -o -name '.installed*' \) \
+            -exec touch -h -d "$FUT" {} + 2>/dev/null || true
+          for f in staging_dir/.prepared staging_dir/host/.prepared; do
+            [ -e "$f" ] && touch -h -d "$FUT" "$f"
+          done
+          mkdir -p tmp
+          echo 1 > tmp/.build
 
       - name: Configure ccache
         run: |
           mkdir -p .ccache
-          # Keep the cache under the ~10 GB GitHub cache budget (dl + ccache).
-          CCACHE_DIR="$PWD/.ccache" ccache --max-size=2G
+          # The build cache now includes host tools and toolchain too; old
+          # generations are pruned by the cache-rollover job below.
+          ccache --max-size=4G
+          ccache --zero-stats
 
       - name: Add Vantage feed
         run: |
@@ -201,7 +243,9 @@ jobs:
           for sym in \
             CONFIG_PACKAGE_luci-theme-vantage \
             CONFIG_PACKAGE_luci-app-vantage \
-            CONFIG_PACKAGE_luci-app-airoha-npu ; do
+            CONFIG_PACKAGE_luci-app-airoha-npu \
+            CONFIG_PACKAGE_airoha-pond \
+            CONFIG_PACKAGE_airoha-ponctl ; do
             if ! grep -qE "^${sym}=y$" .config; then
               echo "::error::${sym} is not enabled after defconfig"
               exit 1
@@ -221,6 +265,24 @@ jobs:
 
       - name: Build firmware
         run: make -j"$(nproc)"
+
+      - name: Save build cache
+        # Don't save partial state from a failed build: it poisons the next run.
+        if: success() && steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .ccache
+            staging_dir/host
+            staging_dir/toolchain-*
+            build_dir/toolchain-*
+            build_dir/host
+          key: ${{ steps.cache-meta.outputs.key }}
+
+      - name: Show ccache statistics
+        if: always()
+        run: |
+          [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -s || true
 
       - name: Pack firmware
         run: |
@@ -244,3 +306,46 @@ jobs:
           path: release/*.tar.zst
           if-no-files-found: error
           retention-days: 7
+
+  cache-rollover:
+    name: Roll build cache generations
+    needs: build
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    concurrency:
+      group: xg-140g-tf-cache-rollover-${{ github.ref }}-${{ needs.build.outputs.cache_prefix }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Roll build cache
+        env:
+          BUILD_CACHE_PREFIX: ${{ needs.build.outputs.cache_prefix }}
+          BUILD_CACHE_KEY: ${{ needs.build.outputs.cache_key }}
+        run: |
+          set -euo pipefail
+
+          # Only roll when the current key has been saved successfully.
+          CURRENT=$(gh cache list --repo "$GH_REPO" --key "$BUILD_CACHE_KEY" \
+            --ref "$GITHUB_REF" --limit 100 --json key --jq '.[].key')
+
+          if ! grep -qxF "$BUILD_CACHE_KEY" <<< "$CURRENT"; then
+            echo "skip cache rollover: current cache is not available yet"
+            exit 0
+          fi
+
+          gh cache list --repo "$GH_REPO" --key "$BUILD_CACHE_PREFIX-" \
+            --ref "$GITHUB_REF" --limit 100 --json id,key \
+            --jq '.[] | [.id, .key] | @tsv' |
+            while IFS=$'\t' read -r CACHE_ID CACHE_KEY; do
+              [ -n "$CACHE_ID" ] || continue
+              [ "$CACHE_KEY" = "$BUILD_CACHE_KEY" ] && continue
+              gh cache delete "$CACHE_ID" --repo "$GH_REPO" ||
+                echo "warning: failed to delete cache $CACHE_ID ($CACHE_KEY)"
+            done
+
+          echo "cache rollover done, kept: $BUILD_CACHE_KEY"
